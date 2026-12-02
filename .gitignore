@@ -20,5 +20,11 @@ env/
 .idea/
 *.swp
 
+# PyInstaller output (built locally — do not commit)
+dist/
+build/
+*.icns
+*.iconset/
+
 # Misc
 GabaMic.md

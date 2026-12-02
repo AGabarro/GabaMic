@@ -102,6 +102,42 @@ screen. GabaMic is ready.
 
 ---
 
+## macOS App Bundle
+
+If you prefer a double-clickable app you can keep in `/Applications` or the Dock,
+build the `.app` bundle instead of running from source.
+
+**Step 1 — Build once**
+
+```bash
+./build_macos.sh
+```
+
+This creates the virtual environment, installs all dependencies, converts the icon,
+and runs PyInstaller. The finished bundle lands at `dist/GabaMic.app`.
+
+> **Requirements:** macOS 12+, Python 3.10–3.12 (`python3` on `PATH`).  
+> `sips` and `iconutil` are standard macOS tools — no extra installs needed.
+
+**Step 2 — Install**
+
+Drag `dist/GabaMic.app` to `/Applications`.
+
+**Step 3 — Launch**
+
+Double-click **GabaMic** in `/Applications` (or add it to the Dock).  
+The menu bar icon appears immediately — no terminal required.
+
+> **Accessibility permission (one time):** the first time you press Alt+S, macOS
+> shows a permission prompt. Click **Open System Settings**, turn on the toggle for
+> GabaMic under **Privacy & Security → Accessibility**, then relaunch.
+
+> **Gatekeeper warning (unsigned app):** the bundle is not code-signed, so macOS may
+> block it on first open. Right-click the app and choose **Open** to bypass the
+> warning. Alternatively, run `xattr -cr dist/GabaMic.app` after building.
+
+---
+
 ## Using GabaMic
 
 Once running, the pill sits at the bottom-centre of your screen above all other windows.
