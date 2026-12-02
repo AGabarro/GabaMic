@@ -4,8 +4,8 @@
   "device": "cpu",
   "compute_type": "int8_float32",
   "sample_rate": 16000,
-  "hotkey_modifier": "alt",
-  "hotkey_key": "s",
+  "hotkey_modifier": "cmd+ctrl",
+  "hotkey_key": "g",
   "silence_rms_threshold": 0.01,
   "min_recording_seconds": 0.5
 }
