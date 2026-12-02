@@ -41,16 +41,25 @@ class HotkeyListener:
         self._on_stop = on_stop
         self._modifier_variants = _MODIFIER_MAP.get(modifier.lower(), _MODIFIER_MAP["alt"])
         self._trigger_char = key.lower()
-        # Build a KeyCode from the character's virtual key code so we match by
-        # physical key position rather than the Unicode character the OS produces.
-        # On macOS, Option+S yields key.char == 'ß' not 's', so char comparison
-        # alone silently fails.  vk matching works regardless of modifier state.
-        self._trigger_vk: int | None = None
-        try:
-            _probe = KeyCode.from_char(key.lower())
-            self._trigger_vk = _probe.vk
-        except Exception:
-            pass
+        # Resolve the trigger key's virtual key code (vk) so we match by physical
+        # key position rather than the Unicode char the OS produces.
+        # On macOS, Option+S yields char='∫' (vk=1), not 's' (vk=1) — same vk,
+        # different char. We store the vk from a plain keypress and match on that.
+        # KeyCode.from_char may not resolve vk in a frozen bundle, so we also keep
+        # the char fallback and add an explicit char-to-vk table for common keys.
+        _CHAR_VK_MAP = {
+            "s": 1, "a": 0, "b": 11, "c": 8, "d": 2, "e": 14, "f": 3,
+            "g": 5, "h": 4, "i": 34, "j": 38, "k": 40, "l": 37, "m": 46,
+            "n": 45, "o": 31, "p": 35, "q": 12, "r": 15, "t": 17, "u": 32,
+            "v": 9, "w": 13, "x": 7, "y": 16, "z": 6,
+        }
+        self._trigger_vk: int | None = _CHAR_VK_MAP.get(key.lower())
+        if self._trigger_vk is None:
+            try:
+                _probe = KeyCode.from_char(key.lower())
+                self._trigger_vk = _probe.vk
+            except Exception:
+                pass
         self._held: set = set()
         self._recording = False
         self._listener: Listener | None = None
