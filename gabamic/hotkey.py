@@ -6,7 +6,7 @@ callbacks without requiring focus on any particular window.
 
 import threading
 
-from pynput.keyboard import Key, Listener
+from pynput.keyboard import Key, KeyCode, Listener
 
 # Maps config string names to the set of pynput Key variants to watch.
 # Left/right variants are included so any physical key triggers the combo.
@@ -41,6 +41,16 @@ class HotkeyListener:
         self._on_stop = on_stop
         self._modifier_variants = _MODIFIER_MAP.get(modifier.lower(), _MODIFIER_MAP["alt"])
         self._trigger_char = key.lower()
+        # Build a KeyCode from the character's virtual key code so we match by
+        # physical key position rather than the Unicode character the OS produces.
+        # On macOS, Option+S yields key.char == 'ß' not 's', so char comparison
+        # alone silently fails.  vk matching works regardless of modifier state.
+        self._trigger_vk: int | None = None
+        try:
+            _probe = KeyCode.from_char(key.lower())
+            self._trigger_vk = _probe.vk
+        except Exception:
+            pass
         self._held: set = set()
         self._recording = False
         self._listener: Listener | None = None
@@ -97,6 +107,11 @@ class HotkeyListener:
         return key in self._modifier_variants
 
     def _is_trigger(self, key) -> bool:
+        # Primary: match by virtual key code (physical key position).
+        # This works even when Option/Alt transforms key.char to a special char.
+        if self._trigger_vk is not None and hasattr(key, "vk") and key.vk is not None:
+            return key.vk == self._trigger_vk
+        # Fallback: char comparison (works on Windows/Linux where Alt doesn't remap chars).
         return (
             hasattr(key, "char")
             and key.char is not None
