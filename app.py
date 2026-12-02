@@ -518,4 +518,8 @@ class GabaMicApp(rumps.App):
 
 
 if __name__ == "__main__":
+    # Required for PyInstaller + multiprocessing on macOS (spawn start method).
+    # Without this, launching the .app spawns infinite new instances.
+    import multiprocessing
+    multiprocessing.freeze_support()
     GabaMicApp().run()
