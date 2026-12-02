@@ -634,27 +634,30 @@ class GabaMicWin:
 
         Caller must have already set ``_recording = False`` and ``_busy = True``
         under ``_state_lock``.  This method clears ``_busy`` when done.
+        A try/finally guarantees ``_busy`` is always cleared even if transcription
+        or injection raises, preventing the pill from locking up after an error.
         """
-        audio = self._recorder.stop()
+        try:
+            audio = self._recorder.stop()
 
-        if len(audio) == 0:
+            if len(audio) == 0:
+                self._set_state("idle")
+                return
+
+            self._set_state("transcribing")
+            text = self._transcriber.transcribe(audio)
+
+            if text:
+                self._injector.inject(text)
+                self._set_state("done", text)
+                threading.Thread(target=self._reset_idle, daemon=True).start()
+            else:
+                self._set_state("idle")
+        except Exception:
+            self._set_state("idle")
+        finally:
             with self._state_lock:
                 self._busy = False
-            self._set_state("idle")
-            return
-
-        self._set_state("transcribing")
-        text = self._transcriber.transcribe(audio)
-
-        with self._state_lock:
-            self._busy = False
-
-        if text:
-            self._injector.inject(text)
-            self._set_state("done", text)
-            threading.Thread(target=self._reset_idle, daemon=True).start()
-        else:
-            self._set_state("idle")
 
     def _reset_idle(self) -> None:
         time.sleep(2.5)
