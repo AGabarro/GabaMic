@@ -44,6 +44,8 @@ class HotkeyListener:
         self._held: set = set()
         self._recording = False
         self._listener: Listener | None = None
+        self._active = False          # True between start() and stop()
+        self._lock = threading.Lock() # guards _listener replacement during restart
 
     # ------------------------------------------------------------------
     # Public API
@@ -51,21 +53,45 @@ class HotkeyListener:
 
     def start(self) -> None:
         """Start the background keyboard listener (non-blocking)."""
-        self._listener = Listener(
-            on_press=self._on_press,
-            on_release=self._on_release,
-        )
-        self._listener.start()
+        self._active = True
+        self._start_listener()
 
     def stop(self) -> None:
         """Stop the background keyboard listener."""
-        if self._listener is not None:
-            self._listener.stop()
-            self._listener = None
+        self._active = False
+        with self._lock:
+            if self._listener is not None:
+                self._listener.stop()
+                self._listener = None
 
     # ------------------------------------------------------------------
     # Internal
     # ------------------------------------------------------------------
+
+    def _start_listener(self) -> None:
+        """Create and start a fresh pynput Listener."""
+        listener = Listener(
+            on_press=self._on_press,
+            on_release=self._on_release,
+        )
+        listener.start()
+        with self._lock:
+            self._listener = listener
+
+    def _restart_listener(self) -> None:
+        """Replace a dead listener with a new one (called from a daemon thread).
+
+        This is the defensive watchdog: if pynput's internal thread dies for any
+        reason (a callback exception that escaped our guard, a system-level hook
+        error), we silently swap in a fresh Listener so the pill stays responsive.
+        """
+        with self._lock:
+            self._listener = None
+        # Reset state so the new listener starts clean.
+        self._held.clear()
+        self._recording = False
+        if self._active:
+            self._start_listener()
 
     def _is_modifier(self, key) -> bool:
         return key in self._modifier_variants
@@ -87,7 +113,9 @@ class HotkeyListener:
             self._held.add(key)
             if self._combo_active() and not self._recording:
                 self._recording = True
-                threading.Thread(target=self._on_start, daemon=True).start()
+                threading.Thread(
+                    target=self._safe_on_start, daemon=True
+                ).start()
         except Exception:
             pass
 
@@ -96,6 +124,23 @@ class HotkeyListener:
             self._held.discard(key)
             if self._recording and not self._combo_active():
                 self._recording = False
-                threading.Thread(target=self._on_stop, daemon=True).start()
+                threading.Thread(
+                    target=self._safe_on_stop, daemon=True
+                ).start()
+        except Exception:
+            pass
+
+    def _safe_on_start(self) -> None:
+        """Call on_start, resetting _recording if it raises."""
+        try:
+            self._on_start()
+        except Exception:
+            # Callback raised — reset flag so the next press can start a recording.
+            self._recording = False
+
+    def _safe_on_stop(self) -> None:
+        """Call on_stop; the flag is already cleared before we're called."""
+        try:
+            self._on_stop()
         except Exception:
             pass

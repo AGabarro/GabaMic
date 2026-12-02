@@ -26,9 +26,10 @@ class TextInjector:
     def inject(self, text: str) -> None:
         """Paste *text* into the currently focused application.
 
-        Copies text to the clipboard, simulates the OS paste shortcut, then
-        leaves the transcribed text in the clipboard so the user can paste it
-        again wherever they like.
+        Saves the current clipboard, copies *text*, simulates the OS paste
+        shortcut, then restores the original clipboard content.  The restore
+        runs in a ``finally`` block so the user's clipboard is never lost even
+        if the key simulation raises.
 
         Args:
             text: The string to inject. If empty, returns immediately.
@@ -36,11 +37,21 @@ class TextInjector:
         if not text:
             return
 
-        pyperclip.copy(text)
-        time.sleep(0.05)
-        self._keyboard.press(_PASTE_KEY)
-        self._keyboard.press("v")
-        self._keyboard.release("v")
-        self._keyboard.release(_PASTE_KEY)
-        time.sleep(0.1)
-        # text intentionally left in clipboard so the user can paste it again
+        try:
+            previous = pyperclip.paste()
+        except Exception:
+            previous = ""
+
+        try:
+            pyperclip.copy(text)
+            time.sleep(0.05)
+            self._keyboard.press(_PASTE_KEY)
+            self._keyboard.press("v")
+            self._keyboard.release("v")
+            self._keyboard.release(_PASTE_KEY)
+            time.sleep(0.1)
+        finally:
+            try:
+                pyperclip.copy(previous)
+            except Exception:
+                pass
