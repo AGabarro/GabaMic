@@ -18,7 +18,10 @@ echo "================================================"
 echo
 
 # ── 1. Check Python version (3.10–3.12 only) ─────────────────────────────────
-PYTHON=$(command -v python3 || true)
+# Respect a PYTHON env var if already set (e.g. PYTHON=/opt/homebrew/bin/python3.11)
+if [[ -z "${PYTHON:-}" ]]; then
+    PYTHON=$(command -v python3 || true)
+fi
 if [[ -z "$PYTHON" ]]; then
     echo "ERROR: python3 not found. Install Python 3.10–3.12 from python.org." >&2
     exit 1
