@@ -452,6 +452,7 @@ pynput needs **Accessibility** permission to read global keystrokes:
 
 ## What NOT to Change Without Thinking
 
+- **`multiprocessing.freeze_support()` in app.py** — required for PyInstaller macOS `.app` bundles. PyInstaller uses Python's `spawn` multiprocessing method on macOS, which re-executes the app binary for each new process. Without `freeze_support()`, launching the `.app` creates one new instance per second until the machine runs out of resources. Do not remove this call.
 - **`sample_rate`** — Whisper is trained at 16 kHz. Changing this breaks transcription.
 - **`_PASTE_KEY` in injector.py** — uses `platform.system()` to pick `Key.cmd` (macOS) or
   `Key.ctrl` (Windows/Linux). Do not hardcode either; the OS detection must stay.
