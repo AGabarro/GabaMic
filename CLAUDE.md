@@ -68,7 +68,8 @@ GabaMic/
 │   ├── audio.py             ← AudioRecorder: start() / stop() → np.ndarray
 │   ├── transcriber.py       ← Transcriber: __init__ loads model, transcribe() → str
 │   ├── injector.py          ← TextInjector: inject(str) via clipboard + paste key
-│   └── hotkey.py            ← HotkeyListener: fires on_start/on_stop callbacks
+│   ├── hotkey.py            ← HotkeyListener: fires on_start/on_stop callbacks
+│   └── hotkey_mac.py        ← MacHotkeyListener: Quartz CGEventTap version used by app.py
 └── tests/
     ├── test_audio.py        ← 5 tests (silence, duration, valid audio, idempotent stop)
     └── test_transcriber.py  ← 4 tests (empty, capitalise, no speech, language param)
@@ -88,7 +89,8 @@ GabaMic/
   "hotkey_modifier": "alt",      // "alt"|"ctrl"|"shift"|"cmd" — passed to HotkeyListener
   "hotkey_key": "s",             // any single character — passed to HotkeyListener
   "silence_rms_threshold": 0.01, // audio quieter than this is discarded
-  "min_recording_seconds": 0.5   // recordings shorter than this are discarded
+  "min_recording_seconds": 0.5,  // recordings shorter than this are discarded
+  "auto_languages": ["en", "es"] // when language is null, pick the best of THESE only
 }
 ```
 
@@ -434,6 +436,30 @@ pynput needs **Accessibility** permission to read global keystrokes:
 
 ---
 
+## macOS `.app` (app.py) — design notes
+
+- **Hotkey:** `app.py` uses `gabamic/hotkey_mac.py` (raw Quartz `CGEventTap`), NOT pynput's
+  Listener. pynput never re-enables its tap after macOS disables it with
+  `kCGEventTapDisabledByTimeout` (happens while Whisper saturates the CPU), so the hotkey
+  silently died after the first transcription. The Quartz listener re-enables the tap,
+  re-syncs physical key state, and retries until permission is granted.
+- **Hotkey is swallowed:** the tap is active (`kCGEventTapOptionDefault`, needs Accessibility),
+  so the trigger keystroke never reaches the focused app (no "ß" from ⌥S, no IDE shortcut).
+- **Language:** with `language: null`, `Transcriber._resolve_language()` runs
+  `detect_language` and picks the best of `auto_languages`; open-ended detection mislabelled
+  short Spanish clips. Note `detect_language` needs a `VadOptions` object, not a dict.
+- **Paste:** on macOS `TextInjector` posts Cmd+V via Quartz with explicit flags
+  (`_QuartzKeyboard`), so a still-held hotkey modifier can't turn it into Ctrl+Cmd+V.
+- **Threads:** daemon threads never touch AppKit; they post to `GabaMicApp._ui`, applied by
+  the main-thread `rumps.timer`. Recording state is a lock-guarded state machine.
+- **Config (frozen):** `~/Library/Application Support/GabaMic/config.json` (seeded from bundle).
+- **Log:** `~/Library/Logs/GabaMic/gabamic.log` (menu → "Open log file").
+- **Permissions after every rebuild:** the bundle is ad-hoc signed, so each rebuild changes
+  its signature and macOS silently invalidates the old Accessibility / Input Monitoring grant
+  (symptom: tap installed but "keeps being disabled" in the log, nothing records). Fix:
+  `tccutil reset Accessibility com.gabarro.gabamic; tccutil reset ListenEvent com.gabarro.gabamic`,
+  relaunch, and re-grant both in System Settings → Privacy & Security.
+
 ## Known Limitations
 
 | Limitation | Detail |
@@ -441,7 +467,6 @@ pynput needs **Accessibility** permission to read global keystrokes:
 | `app.py` is macOS-only | Depends on `rumps` + `AppKit`/`Foundation` (PyObjC). No cross-platform equivalent without a GUI toolkit rewrite. |
 | No Wayland support | `pynput`'s global listener uses Xlib — Linux users on Wayland must use `web.py`. |
 | Clipboard clobber on crash | If the process is killed between `pyperclip.copy()` and the restore, the user's clipboard is overwritten. The `finally` block covers normal flow. |
-| rumps thread safety | `self.title` and menu item titles are set from HotkeyListener daemon threads. This works in practice but is technically unsafe. A future fix would use `rumps.timers`. |
 | First model download | faster-whisper downloads ~150 MB to `~/.cache/huggingface/hub/` (macOS/Linux) or `%USERPROFILE%\.cache\huggingface\hub\` (Windows) on first run. |
 | Accessibility prompt | macOS shows a permission dialog on the first hotkey press if Accessibility is not yet granted. The app appears frozen until the user responds. |
 | Single language at a time | Auto-detect handles mixed Spanish/English well, but within a single utterance only one language is detected. |
@@ -452,6 +477,7 @@ pynput needs **Accessibility** permission to read global keystrokes:
 
 ## What NOT to Change Without Thinking
 
+- **`multiprocessing.freeze_support()` in app.py** — required for PyInstaller macOS `.app` bundles. PyInstaller uses Python's `spawn` multiprocessing method on macOS, which re-executes the app binary for each new process. Without `freeze_support()`, launching the `.app` creates one new instance per second until the machine runs out of resources. Do not remove this call.
 - **`sample_rate`** — Whisper is trained at 16 kHz. Changing this breaks transcription.
 - **`_PASTE_KEY` in injector.py** — uses `platform.system()` to pick `Key.cmd` (macOS) or
   `Key.ctrl` (Windows/Linux). Do not hardcode either; the OS detection must stay.

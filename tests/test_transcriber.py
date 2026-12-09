@@ -52,3 +52,22 @@ def test_language_passed_to_model():
 
         call_kwargs = MockModel.return_value.transcribe.call_args[1]
         assert call_kwargs["language"] == "es"
+
+
+def test_auto_detect_restricted_to_candidate_languages():
+    """With candidate_languages, the best candidate wins even if another language scores higher."""
+    with patch("gabamic.transcriber.WhisperModel") as MockModel:
+        from gabamic.transcriber import Transcriber
+
+        model = MockModel.return_value
+        model.detect_language.return_value = (
+            "pt", 0.5, [("pt", 0.5), ("es", 0.3), ("en", 0.1)]
+        )
+        seg = MagicMock()
+        seg.text = "hola"
+        model.transcribe.return_value = ([seg], MagicMock())
+
+        t = Transcriber(candidate_languages=["en", "es"])
+        t.transcribe(np.ones(16000, dtype=np.float32))
+
+        assert model.transcribe.call_args[1]["language"] == "es"

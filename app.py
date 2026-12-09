@@ -15,8 +15,11 @@ Colour palette:
 """
 
 import json
+import logging
 import pathlib
 import queue
+import shutil
+import sys
 import threading
 import time
 
@@ -24,15 +27,94 @@ import numpy as np
 import rumps
 
 from gabamic.audio import AudioRecorder
-from gabamic.hotkey import HotkeyListener
+from gabamic.hotkey_mac import MacHotkeyListener
 from gabamic.injector import TextInjector
 from gabamic.transcriber import Transcriber
 
-CONFIG_PATH = pathlib.Path(__file__).parent / "config.json"
-_ICON_PATH  = pathlib.Path(__file__).parent / "GabaMic.png"
+_FROZEN      = getattr(sys, "frozen", False)
+_BUNDLE_DIR  = pathlib.Path(getattr(sys, "_MEIPASS", pathlib.Path(__file__).parent))
+_ICON_PATH   = _BUNDLE_DIR / "GabaMic.png"
+_SUPPORT_DIR = pathlib.Path.home() / "Library" / "Application Support" / "GabaMic"
+LOG_PATH     = pathlib.Path.home() / "Library" / "Logs" / "GabaMic" / "gabamic.log"
+
+
+def _find_config() -> pathlib.Path:
+    """Return a user-writable config.json.
+
+    In the .app bundle the shipped config lives inside the (signed) bundle,
+    so on first launch it is copied to
+    ~/Library/Application Support/GabaMic/config.json — edit that one.
+    From source, the repo's config.json is used directly.
+    """
+    if not _FROZEN:
+        return pathlib.Path(__file__).parent / "config.json"
+    user_cfg = _SUPPORT_DIR / "config.json"
+    if not user_cfg.exists():
+        _SUPPORT_DIR.mkdir(parents=True, exist_ok=True)
+        bundled = _BUNDLE_DIR / "config.json"
+        if bundled.exists():
+            shutil.copy(bundled, user_cfg)
+    return user_cfg
+
+
+CONFIG_PATH = _find_config()
+
+log = logging.getLogger("gabamic")
+
+
+def _setup_logging() -> None:
+    """Log to ~/Library/Logs/GabaMic/gabamic.log (the .app has no console)."""
+    LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    handlers: list[logging.Handler] = [logging.FileHandler(LOG_PATH, encoding="utf-8")]
+    if not _FROZEN:
+        handlers.append(logging.StreamHandler())
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s [%(threadName)s] %(name)s: %(message)s",
+        handlers=handlers,
+    )
+    sys.excepthook = lambda *exc: log.critical("Uncaught exception", exc_info=exc)
+    threading.excepthook = lambda a: log.critical(
+        "Uncaught exception in thread %s", a.thread.name if a.thread else "?",
+        exc_info=(a.exc_type, a.exc_value, a.exc_traceback),
+    )
+
+
+def _permissions_ok() -> bool:
+    """True when this process may post synthetic key events (needed to paste)."""
+    try:
+        import Quartz
+        return bool(Quartz.CGPreflightPostEventAccess()) and \
+            bool(Quartz.CGPreflightListenEventAccess())
+    except Exception:
+        return True
+
+
+def _request_permissions() -> None:
+    """Trigger the macOS permission prompts (no-op if already granted)."""
+    try:
+        import Quartz
+        import HIServices
+        if not Quartz.CGPreflightListenEventAccess():
+            Quartz.CGRequestListenEventAccess()      # Input Monitoring (hotkey)
+        if not Quartz.CGPreflightPostEventAccess():
+            Quartz.CGRequestPostEventAccess()        # Accessibility (Cmd+V paste)
+        HIServices.AXIsProcessTrustedWithOptions(
+            {HIServices.kAXTrustedCheckOptionPrompt: True}
+        )
+    except Exception:
+        log.exception("Permission request failed")
+
+
+def _open_privacy_settings(_sender=None) -> None:
+    import subprocess
+    subprocess.Popen([
+        "open",
+        "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
+    ])
 
 LANGUAGE_CYCLE = [
-    (None, "Auto-detect"),
+    (None, "Auto (English / Spanish)"),
     ("en", "English"),
     ("es", "Spanish"),
 ]
@@ -205,6 +287,11 @@ function setState(state, text) {
       ? text.slice(0, 22) + '\u2026' : (text || 'Done');
     statusText.textContent = preview;
     statusText.className   = 'status-text';
+  } else {
+    // 'loading' / 'error' / anything else: show the given message
+    dot.className = state === 'loading' ? 'dot transcribing' : 'dot done';
+    statusText.textContent = text || state;
+    statusText.className   = 'status-text';
   }
 }
 </script>
@@ -242,11 +329,16 @@ class _OverlayPanel:
     W, H   = 240, 44
     CORNER = 22          # full pill = H / 2
 
-    def __init__(self) -> None:
+    def __init__(self, on_click=None) -> None:
+        self._on_click = on_click   # called (main thread) on a click without drag
         from AppKit import (
             NSPanel, NSScreen, NSColor,
             NSWindowStyleMaskBorderless, NSWindowStyleMaskNonactivatingPanel,
-            NSBackingStoreBuffered, NSFloatingWindowLevel,
+            NSBackingStoreBuffered, NSStatusWindowLevel,
+            NSWindowCollectionBehaviorCanJoinAllSpaces,
+            NSWindowCollectionBehaviorFullScreenAuxiliary,
+            NSWindowCollectionBehaviorStationary,
+            NSWindowCollectionBehaviorIgnoresCycle,
         )
         from Foundation import NSMakeRect
         from WebKit import WKWebView, WKWebViewConfiguration
@@ -261,7 +353,17 @@ class _OverlayPanel:
         panel = NSPanel.alloc().initWithContentRect_styleMask_backing_defer_(
             rect, style, NSBackingStoreBuffered, False
         )
-        panel.setLevel_(NSFloatingWindowLevel + 2)
+        # Status-bar level + these behaviours keep the pill visible on every
+        # Space, including other apps' full-screen Spaces.
+        panel.setLevel_(NSStatusWindowLevel)
+        panel.setCollectionBehavior_(
+            NSWindowCollectionBehaviorCanJoinAllSpaces
+            | NSWindowCollectionBehaviorFullScreenAuxiliary
+            | NSWindowCollectionBehaviorStationary
+            | NSWindowCollectionBehaviorIgnoresCycle
+        )
+        panel.setHidesOnDeactivate_(False)
+        panel.setFloatingPanel_(True)
         panel.setOpaque_(False)
         panel.setBackgroundColor_(NSColor.clearColor())
         panel.setHasShadow_(True)
@@ -293,7 +395,7 @@ class _OverlayPanel:
         content.addSubview_(wk_view)
         self._wk_view = wk_view
 
-        panel.orderFront_(None)
+        panel.orderFrontRegardless()
         self._setup_drag()
 
     # ── Drag via NSEvent local monitor ────────────────────────────────────
@@ -340,6 +442,13 @@ class _OverlayPanel:
             return event
 
         def _up(event):
+            if drag['active'] and self._on_click is not None:
+                loc = NSEvent.mouseLocation()
+                if abs(loc.x - drag['cx']) < 4 and abs(loc.y - drag['cy']) < 4:
+                    try:
+                        self._on_click()
+                    except Exception:
+                        log.exception("Pill click handler failed")
             drag['active'] = False
             return event
 
@@ -362,32 +471,67 @@ class _OverlayPanel:
             self._wk_view.evaluateJavaScript_completionHandler_(js, None)
         except Exception:
             pass
-        self._panel.orderFront_(None)
+        self._panel.orderFrontRegardless()
+
+    def ensure_visible(self) -> None:
+        """Re-show the pill if it is not on the current Space (main thread)."""
+        if not self._panel.isOnActiveSpace() or not self._panel.isVisible():
+            self._panel.orderFrontRegardless()
 
 
 # ---------------------------------------------------------------------------
 # Application
 # ---------------------------------------------------------------------------
 
+_MODIFIER_LABELS = {"alt": "⌥", "ctrl": "⌃", "shift": "⇧", "cmd": "⌘"}
+
+_MENU_TITLES = {        # menu bar text next to the icon, per state
+    "loading":      "…",
+    "recording":    "🔴",
+    "transcribing": "⏳",
+}
+
+
+def _hotkey_label(cfg: dict) -> str:
+    mods = cfg.get("hotkey_modifier", "alt").split("+")
+    return "".join(_MODIFIER_LABELS.get(m.strip().lower(), m) for m in mods) + \
+        cfg.get("hotkey_key", "s").upper()
+
+
 class GabaMicApp(rumps.App):
+    """Menu bar app.
+
+    Threading rules:
+      * Hotkey / click / model-loading work runs in daemon threads.
+      * Those threads NEVER touch AppKit (title, menu, HUD).  They post
+        ``(state, text)`` to ``self._ui`` and the main-thread timer
+        ``_ui_tick`` applies it.
+      * ``self._state`` (loading → idle → recording → transcribing → idle)
+        is guarded by ``self._lock`` so overlapping hotkey presses / clicks
+        can never start a second stream or a second transcription.
+    """
 
     def __init__(self) -> None:
         icon = str(_ICON_PATH) if _ICON_PATH.exists() else None
         super().__init__("GabaMic", icon=icon, template=False, quit_button=None)
 
         cfg = load_config()
+        self._cfg = cfg
+        log.info("Config: %s (%s)", CONFIG_PATH, cfg)
+
+        self._lock  = threading.Lock()
+        self._state = "loading"
+        self._ui: queue.Queue = queue.Queue()
+        self._hide_at: float | None = None
+        self._last_perm_ok: bool | None = None
+        self._last_click = 0.0
 
         self._recorder = AudioRecorder(
             sample_rate           = cfg.get("sample_rate", 16000),
             silence_rms_threshold = cfg.get("silence_rms_threshold", 0.01),
             min_recording_seconds = cfg.get("min_recording_seconds", 0.5),
         )
-        self._transcriber = Transcriber(
-            model_size   = cfg.get("model_size", "base"),
-            device       = cfg.get("device", "cpu"),
-            compute_type = cfg.get("compute_type", "int8"),
-            language     = cfg.get("language"),
-        )
+        self._transcriber: Transcriber | None = None
         self._injector = TextInjector()
 
         # Language cycle
@@ -398,124 +542,221 @@ class GabaMicApp(rumps.App):
         )
 
         # Menu
-        self._status_item = rumps.MenuItem("Status: Idle", callback=None)
-        self._lang_item   = rumps.MenuItem(
+        self._status_item = rumps.MenuItem("Status: Loading model…", callback=None)
+        self._hotkey_item = rumps.MenuItem(
+            f"Hold {_hotkey_label(cfg)} or click the pill to dictate", callback=None
+        )
+        self._perm_item = rumps.MenuItem(
+            "⚠️ Grant permissions… (Accessibility + Input Monitoring)",
+            callback=_open_privacy_settings,
+        )
+        self._lang_item = rumps.MenuItem(
             f"Language: {LANGUAGE_CYCLE[self._lang_index][1]}",
             callback=self._cycle_language,
         )
         self.menu = [
             self._status_item,
+            self._hotkey_item,
+            self._perm_item,
             None,
             self._lang_item,
+            rumps.MenuItem("Open log file", callback=self._open_log),
             None,
             rumps.MenuItem("Quit GabaMic", callback=lambda _: rumps.quit_application()),
         ]
 
         # Floating HUD (created on main thread — AppKit requires this)
         try:
-            self._overlay: _OverlayPanel | None = _OverlayPanel()
-            self._overlay.show("idle", "")
+            self._overlay: _OverlayPanel | None = _OverlayPanel(on_click=self._on_pill_click)
         except Exception:
+            log.exception("Could not create HUD overlay")
             self._overlay = None   # graceful fallback when no display
+        self._post("loading", "Loading model…")
 
-        # Thread-safe command queue
-        # Producer: daemon threads (_on_start / _on_stop)
-        # Consumer: main-thread timer (_overlay_tick)
-        self._overlay_cmds: queue.Queue = queue.Queue()
-        self._hide_at: float | None     = None
+        # Ask macOS for Input Monitoring / Accessibility if not granted yet
+        _request_permissions()
 
-        # Warm up Whisper in background before first real use
-        threading.Thread(target=self._warmup, daemon=True).start()
-
-        # Hotkey listener (non-blocking background thread)
-        self._hotkey = HotkeyListener(
-            on_start=self._on_start,
-            on_stop=self._on_stop,
+        # Hotkey listener (own thread + CFRunLoop; retries until permitted)
+        self._hotkey = MacHotkeyListener(
+            on_start=self._on_hotkey_start,
+            on_stop=self._on_hotkey_stop,
             modifier=cfg.get("hotkey_modifier", "alt"),
             key=cfg.get("hotkey_key", "s"),
         )
         self._hotkey.start()
 
-    # ------------------------------------------------------------------
-    # Warmup
-    # ------------------------------------------------------------------
-
-    def _warmup(self) -> None:
-        self._transcriber.transcribe(np.zeros(16000, dtype=np.float32))
+        # Load + warm up Whisper without blocking the menu bar
+        threading.Thread(target=self._load_model, name="ModelLoader", daemon=True).start()
 
     # ------------------------------------------------------------------
-    # UI helpers
+    # Model loading
     # ------------------------------------------------------------------
 
-    def _set_status(self, label: str) -> None:
-        self._status_item.title = f"Status: {label}"
-
-    # ------------------------------------------------------------------
-    # Hotkey callbacks  (daemon threads — no AppKit calls here)
-    # ------------------------------------------------------------------
-
-    def _on_start(self) -> None:
-        self.title = "🔴"
-        self._set_status("Recording")
-        self._recorder.start()
-        self._overlay_cmds.put(("recording", ""))
-
-    def _on_stop(self) -> None:
-        audio = self._recorder.stop()
-
-        if len(audio) == 0:
-            self.title = None
-            self._set_status("Idle")
-            self._overlay_cmds.put(("idle", ""))
+    def _load_model(self) -> None:
+        cfg = self._cfg
+        try:
+            t0 = time.monotonic()
+            transcriber = Transcriber(
+                model_size   = cfg.get("model_size", "base"),
+                device       = cfg.get("device", "cpu"),
+                compute_type = cfg.get("compute_type", "int8"),
+                language     = cfg.get("language"),
+                candidate_languages = cfg.get("auto_languages", ["en", "es"]),
+            )
+            transcriber.language = LANGUAGE_CYCLE[self._lang_index][0]
+            self._post("loading", "Warming up…")
+            transcriber.transcribe(np.zeros(16000, dtype=np.float32))
+            log.info("Model ready in %.1fs", time.monotonic() - t0)
+        except Exception:
+            log.exception("Failed to load Whisper model")
+            self._post("error", "Model failed — see log")
             return
-
-        self.title = "⏳"
-        self._set_status("Transcribing")
-        self._overlay_cmds.put(("transcribing", ""))
-
-        text = self._transcriber.transcribe(audio)
-
-        self.title = None
-        self._set_status("Idle")
-
-        if text:
-            self._injector.inject(text)
-            self._overlay_cmds.put(("done", text))
-        else:
-            self._overlay_cmds.put(("idle", ""))
+        with self._lock:
+            self._transcriber = transcriber
+            self._state = "idle"
+        self._post("idle")
 
     # ------------------------------------------------------------------
-    # Overlay ticker — fires on the main AppKit thread every 100 ms
+    # Recording state machine (called from daemon threads)
     # ------------------------------------------------------------------
+
+    def _begin_recording(self) -> None:
+        with self._lock:
+            if self._state != "idle":
+                log.info("Start ignored (state=%s)", self._state)
+                return
+            try:
+                self._recorder.start()
+            except Exception:
+                log.exception("Could not open microphone")
+                self._post("error", "Mic error — see log")
+                return
+            self._state = "recording"
+        log.info("Recording started")
+        self._post("recording")
+
+    def _finish_recording(self) -> None:
+        with self._lock:
+            if self._state != "recording":
+                return
+            self._state = "transcribing"
+        try:
+            audio = self._recorder.stop()
+            log.info("Recording stopped: %.2fs of audio", len(audio) / 16000)
+            if len(audio) == 0:
+                self._post("idle")
+                return
+            self._post("transcribing")
+            text = self._transcriber.transcribe(audio)
+            log.info("Transcribed %d chars", len(text))
+            if text:
+                self._injector.inject(text)
+                self._post("done", text)
+            else:
+                self._post("idle")
+        except Exception:
+            log.exception("Recording/transcription failed")
+            self._post("error", "Error — see log")
+        finally:
+            with self._lock:
+                self._state = "idle"
+
+    def _on_hotkey_start(self) -> None:
+        self._begin_recording()
+
+    def _on_hotkey_stop(self) -> None:
+        self._finish_recording()
+
+    def _on_pill_click(self) -> None:
+        """Main thread → hand off so AppKit is never blocked."""
+        now = time.monotonic()
+        if now - self._last_click < 0.35:   # one click can arrive twice
+            return
+        self._last_click = now
+        def toggle() -> None:
+            if self._state == "recording":
+                self._finish_recording()
+            else:
+                self._begin_recording()
+        threading.Thread(target=toggle, daemon=True).start()
+
+    # ------------------------------------------------------------------
+    # UI (main thread only)
+    # ------------------------------------------------------------------
+
+    def _post(self, state: str, text: str = "") -> None:
+        """Thread-safe: queue a UI update for the main-thread timer."""
+        self._ui.put((state, text))
+
+    def _apply(self, state: str, text: str) -> None:
+        self.title = _MENU_TITLES.get(state)
+        label = {
+            "loading": text or "Loading…", "idle": "Idle", "recording": "Recording",
+            "transcribing": "Transcribing", "done": "Idle", "error": text or "Error",
+        }.get(state, state)
+        self._status_item.title = f"Status: {label}"
+        if self._overlay is not None:
+            self._overlay.show(state, text)
+        self._hide_at = (time.monotonic() + (2.5 if state == "done" else 4.0)) \
+            if state in ("done", "error") else None
 
     @rumps.timer(0.1)
-    def _overlay_tick(self, _sender) -> None:
-        if self._overlay is None:
-            return
-
-        while not self._overlay_cmds.empty():
-            state, text = self._overlay_cmds.get_nowait()
-            self._overlay.show(state, text)
-            self._hide_at = (time.monotonic() + 2.5) if state == "done" else None
+    def _ui_tick(self, _sender) -> None:
+        try:
+            while True:
+                state, text = self._ui.get_nowait()
+                self._apply(state, text)
+        except queue.Empty:
+            pass
 
         if self._hide_at is not None and time.monotonic() >= self._hide_at:
-            self._overlay.show("idle", "")
             self._hide_at = None
+            if self._overlay is not None:
+                self._overlay.show("idle", "")
+
+    @rumps.timer(2.0)
+    def _perm_tick(self, _sender) -> None:
+        if self._overlay is not None:
+            try:
+                self._overlay.ensure_visible()
+            except Exception:
+                log.exception("ensure_visible failed")
+        ok = self._hotkey.tap_ok and _permissions_ok()
+        if ok != self._last_perm_ok:
+            self._last_perm_ok = ok
+            self._perm_item.hidden = ok
+            if not ok:
+                log.warning("Missing permission: hotkey tap=%s, post events=%s",
+                            self._hotkey.tap_ok, _permissions_ok())
 
     # ------------------------------------------------------------------
-    # Language toggle
+    # Menu actions
     # ------------------------------------------------------------------
+
+    def _open_log(self, _sender) -> None:
+        import subprocess
+        subprocess.Popen(["open", str(LOG_PATH)])
 
     def _cycle_language(self, _sender) -> None:
         self._lang_index       = (self._lang_index + 1) % len(LANGUAGE_CYCLE)
         code, label            = LANGUAGE_CYCLE[self._lang_index]
         self._lang_item.title  = f"Language: {label}"
-        self._transcriber.language = code
+        if self._transcriber is not None:
+            self._transcriber.language = code
 
-        cfg = load_config()
-        cfg["language"] = code
-        save_config(cfg)
+        try:
+            cfg = load_config()
+            cfg["language"] = code
+            save_config(cfg)
+        except Exception:
+            log.exception("Could not save language to %s", CONFIG_PATH)
 
 
 if __name__ == "__main__":
+    # Required for PyInstaller + multiprocessing on macOS (spawn start method).
+    # Without this, launching the .app spawns infinite new instances.
+    import multiprocessing
+    multiprocessing.freeze_support()
+    _setup_logging()
+    log.info("GabaMic starting (frozen=%s, python=%s)", _FROZEN, sys.version.split()[0])
     GabaMicApp().run()

@@ -42,7 +42,10 @@ class AudioRecorder:
 
     def start(self) -> None:
         """Begin streaming audio from the default microphone (non-blocking)."""
-        self._chunks = []
+        if self._stream is not None:      # never leak a previous stream
+            self.stop()
+        with self._lock:
+            self._chunks = []
         self._stream = sd.InputStream(
             samplerate=self.sample_rate,
             channels=1,
@@ -61,10 +64,12 @@ class AudioRecorder:
             - the recording RMS is below ``silence_rms_threshold``, or
             - the duration is shorter than ``min_recording_seconds``.
         """
-        if self._stream is not None:
-            self._stream.stop()
-            self._stream.close()
-            self._stream = None
+        stream, self._stream = self._stream, None
+        if stream is not None:
+            try:
+                stream.stop()
+            finally:
+                stream.close()
 
         with self._lock:
             chunks = list(self._chunks)

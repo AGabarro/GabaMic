@@ -63,6 +63,8 @@ hiddenimports += [
     "Foundation",
     "WebKit",
     "objc",
+    "Quartz",        # CGEventTap hotkey (gabamic/hotkey_mac.py) + Cmd+V paste
+    "HIServices",    # Accessibility permission check / prompt
 ]
 
 # ── Analysis ──────────────────────────────────────────────────────────────────

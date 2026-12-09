@@ -1,11 +1,15 @@
 """Speech-to-text engine using faster-whisper."""
 
+import logging
 import os
 
 import numpy as np
 from faster_whisper import WhisperModel
+from faster_whisper.vad import VadOptions
 
 os.environ.setdefault("HF_HUB_VERBOSITY", "error")
+
+log = logging.getLogger(__name__)
 
 
 class Transcriber:
@@ -21,8 +25,14 @@ class Transcriber:
         device: str = "cpu",
         compute_type: str = "int8",
         language: str | None = None,
+        candidate_languages: list[str] | None = None,
     ) -> None:
         self.language = language  # None = auto-detect; "en" or "es" = forced
+        # When auto-detecting, restrict the choice to these languages
+        # (e.g. ["en", "es"]).  Whisper's open-ended detection picks among
+        # ~100 languages and often mislabels short Spanish clips
+        # (pt / gl / ca / en …), so we pick the best-scoring candidate.
+        self.candidate_languages = candidate_languages or None
         self.model = WhisperModel(
             model_size,
             device=device,
@@ -45,7 +55,7 @@ class Transcriber:
 
         segments, _info = self.model.transcribe(
             audio,
-            language=self.language,
+            language=self._resolve_language(audio),
             beam_size=2,
             vad_filter=True,
             vad_parameters={"min_silence_duration_ms": 300},
@@ -60,3 +70,24 @@ class Transcriber:
             return ""
 
         return text[0].upper() + text[1:]
+
+    def _resolve_language(self, audio: np.ndarray) -> str | None:
+        """Forced language, else the most likely of ``candidate_languages``."""
+        if self.language is not None or not self.candidate_languages:
+            return self.language
+        try:
+            _lang, _p, all_probs = self.model.detect_language(
+                audio, vad_filter=True,
+                vad_parameters=VadOptions(min_silence_duration_ms=300),
+            )
+        except Exception:
+            # e.g. VAD found no speech at all: let transcribe() handle it
+            log.debug("Language detection failed", exc_info=True)
+            return None
+        probs = dict(all_probs)
+        best = max(self.candidate_languages, key=lambda c: probs.get(c, 0.0))
+        log.info(
+            "Language: %s (%s)", best,
+            ", ".join(f"{c}={probs.get(c, 0.0):.2f}" for c in self.candidate_languages),
+        )
+        return best
